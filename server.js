@@ -1,50 +1,77 @@
 const http = require('http');
+const https = require('https');
+
 const PORT = process.env.PORT || 10000;
 const UPSTREAM = 'https://api.groq.com/openai';
+const TIMEOUT_MS = 100000;
+
+// One fresh TLS connection per call: pooled sockets to Groq were stalling after the
+// first request on the free instance (agent: false), so keepalive is not used.
+function forward(method, path, headers, body) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(UPSTREAM + path);
+    const started = Date.now();
+    const req = https.request({
+      hostname: url.hostname,
+      path: url.pathname + url.search,
+      method,
+      headers,
+      agent: false,
+      timeout: TIMEOUT_MS,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        console.log(`${method} ${path} upstream=${res.statusCode} ${Date.now() - started}ms`);
+        resolve({ status: res.statusCode, type: res.headers['content-type'], body: Buffer.concat(chunks) });
+      });
+    });
+    req.on('timeout', () => { console.log(`${method} ${path} upstream timeout`); req.destroy(new Error('upstream timeout')); });
+    req.on('error', (err) => { console.log(`${method} ${path} upstream error ${err.message}`); reject(err); });
+    if (body && body.length) req.write(body);
+    req.end();
+  });
+}
+
+function reply(res, status, type, body) {
+  res.writeHead(status, { 'content-type': type || 'application/json', 'cache-control': 'no-store' });
+  res.end(body);
+}
 
 http.createServer(async (req, res) => {
   if (req.method === 'GET' && (req.url === '/health' || req.url === '/')) {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ ok: true, time: new Date().toISOString() }));
+    return reply(res, 200, 'application/json', JSON.stringify({ ok: true, time: new Date().toISOString() }));
   }
+
+  const auth = req.headers.authorization || '';
+  if (!auth.startsWith('Bearer ')) {
+    return reply(res, 401, 'application/json', JSON.stringify({ error: { message: 'missing bearer' } }));
+  }
+
   if (req.method === 'GET' && (req.url === '/v1/models' || req.url === '/openai/v1/models')) {
-    const auth = req.headers.authorization || '';
-    if (!auth.startsWith('Bearer ')) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ error: { message: 'missing bearer' } }));
-    }
     try {
-      const r = await fetch(`${UPSTREAM}/v1/models`, { headers: { authorization: auth } });
-      res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'application/json' });
-      res.end(Buffer.from(await r.arrayBuffer()));
+      const r = await forward('GET', '/v1/models', { authorization: auth });
+      return reply(res, r.status, r.type, r.body);
     } catch (e) {
-      res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: String(e) } }));
+      return reply(res, 502, 'application/json', JSON.stringify({ error: { message: String(e) } }));
     }
-    return;
   }
+
   if (req.method === 'POST' && (req.url === '/v1/chat/completions' || req.url === '/openai/v1/chat/completions')) {
-    const auth = req.headers.authorization || '';
-    if (!auth.startsWith('Bearer ')) {
-      res.writeHead(401, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ error: { message: 'missing bearer' } }));
-    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks);
     try {
-      const r = await fetch(`${UPSTREAM}/v1/chat/completions`, {
-        method: 'POST',
-        headers: { authorization: auth, 'content-type': 'application/json' },
-        body: Buffer.concat(chunks),
-      });
-      res.writeHead(r.status, { 'content-type': r.headers.get('content-type') || 'application/json' });
-      res.end(Buffer.from(await r.arrayBuffer()));
+      const r = await forward('POST', '/v1/chat/completions', {
+        authorization: auth,
+        'content-type': 'application/json',
+        'content-length': body.length,
+      }, body);
+      return reply(res, r.status, r.type, r.body);
     } catch (e) {
-      res.writeHead(502, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: String(e) } }));
+      return reply(res, 502, 'application/json', JSON.stringify({ error: { message: String(e) } }));
     }
-    return;
   }
-  res.writeHead(404, { 'content-type': 'application/json' });
-  res.end(JSON.stringify({ error: { message: 'not found' } }));
+
+  reply(res, 404, 'application/json', JSON.stringify({ error: { message: 'not found' } }));
 }).listen(PORT, () => console.log(`groq-relay listening on ${PORT}`));
